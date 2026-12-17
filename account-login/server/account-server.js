@@ -34,6 +34,7 @@ import https from 'node:https'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import net from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 
@@ -296,6 +297,44 @@ function sendJson(response, status, data)
         'Cache-Control': 'no-store'
     })
     response.end(body)
+}
+
+// ———— 取「真正的客户端 IP」 ————
+//
+// 线上账号服务挂在 Nginx 后面，request.socket.remoteAddress 永远只有 127.0.0.1。
+// 直接拿它当键，按 IP 限流就变成了全站共用一个额度：一个人刷满 30 次，所有人都注册不了。
+// 只有对端确实是自己的反向代理（默认本机），才相信它转发过来的 X-Real-IP / X-Forwarded-For；
+// 直连过来的请求不管带什么头都不认，否则随便伪造一个就能绕过限流。
+const TRUSTED_PROXIES = new Set(
+    String(process.env.TRUSTED_PROXIES || '127.0.0.1,::1')
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean)
+)
+
+function clientIp(request)
+{
+    const peer = String(request.socket.remoteAddress || '').replace(/^::ffff:/, '')
+
+    if(!peer)
+        return 'unknown'
+
+    if(!TRUSTED_PROXIES.has(peer))
+        return peer
+
+    const realIp = String(request.headers['x-real-ip'] || '').trim()
+
+    if(net.isIP(realIp))
+        return realIp
+
+    // X-Forwarded-For 形如「客户端, 代理1, 代理2」，最后一段才是离我们最近、最可信的那一跳
+    const forwarded = String(request.headers['x-forwarded-for'] || '').split(',')
+    const last = forwarded[forwarded.length - 1].trim()
+
+    if(net.isIP(last))
+        return last
+
+    return peer
 }
 
 // 收请求体，超长就直接放弃（免得有人拿超大 body 打内存）
@@ -645,7 +684,7 @@ async function apiRegister(request, response)
     if(!db)
         return sendJson(response, 503, { error: 'server' })
 
-    const ip = request.socket.remoteAddress || 'unknown'
+    const ip = clientIp(request)
 
     if(!allowRegisterFromIp(ip))
         return sendJson(response, 429, { error: 'ip' })
@@ -1251,7 +1290,7 @@ async function apiAdvisor(request, response)
         return sendJson(response, 503, { error: 'noKey', message: '服务器还没配置 DEEPSEEK_API_KEY，基地 AI 暂时无法应答。' })
 
     // 粗粒度限流：同一 IP 提问太快就挡一下，免得手滑连点烧钱
-    const ip = request.socket.remoteAddress || 'unknown'
+    const ip = clientIp(request)
     const now = Date.now()
 
     if(now - (advisorLast.get(ip) || 0) < ADVISOR_MIN_INTERVAL)
